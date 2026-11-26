@@ -1,316 +1,345 @@
+"""Estimate the standard error of a mean from evenly spaced observations."""
+
+from dataclasses import dataclass
+from math import sqrt
+from operator import index
+from typing import Literal, SupportsFloat, SupportsIndex
+
 import numpy as np
-from abc import abstractmethod
+from numpy.typing import ArrayLike, NDArray
+from scipy.signal import correlate
+
+type BlockMethod = Literal["circular", "stationary", "tapered"]
+type TruncationMethod = Literal["minimum", "zero"]
+type FloatArray = NDArray[np.float64]
+
+_TAPER_WIDTH = 0.43
+
+# The pilot uses the absolute lag moment for circular and stationary blocks,
+# and the second lag moment for tapered blocks. Section 7 of Tapered Block
+# Bootstrap for Unit Root Testing gives the tapered bias constant in terms of
+# half the curvature of the normalized taper autocorrelation at zero. The
+# tapered variance constant is four times the integral of its square on [0, 1].
+_TAPER_HALF_CURVATURE = 1 / (_TAPER_WIDTH * (1 - 4 * _TAPER_WIDTH / 3))
+_PLUGIN_CONSTANTS: dict[BlockMethod, tuple[int, float, float]] = {
+    "circular": (1, 2, 4 / 3),
+    "stationary": (1, 2, 2),
+    "tapered": (2, 4 * _TAPER_HALF_CURVATURE**2, 1.099289122),
+}
 
 
-class BootstrapEstimator:
-    """ A base class for various block bootstrap methods """
+@dataclass(frozen=True)
+class MeanUncertaintyResult:
+    """The sample mean and its estimated uncertainty.
 
-    def __init__(self, X, round=True):
-        """
-        Parameters
-        ----------
-        X : array-like
-            Array of data of interest
-        round : bool (optional)
-            Whether or not to round the optimal block length to the nearest integer. True for all except the stationary bootstrap.
-        """"
-        X = np.ravel(X)
-        self.N = len(X)
-        self.mean = np.mean(X)
-        self.b = self.get_opt_block_length(X, round)
-        self.var = self.estimate_variance(X)
-
-    def get_opt_block_length(self, X, round):
-        """
-        Automatic optimal block length estimation based on work by Politis & White (2001, c. 2007). Adapted from MATLAB
-        script written by Andrew Patton. We have extended the code to also function for estimating the optimal block
-        length for the tapered block bootstrap.
-
-        Parameters
-        ----------
-        X : numpy.ndarray
-            A 1-dimensional numpy array containing the data in question
-        round : bool (Optional; default=True)
-            Dictates whether or not to round the final block length (Bstar) to the nearest integer before returning
-
-        Returns
-        -------
-        Bstar : int, (float)
-            Estimate of the optimal block length for the given bootstrap method and data. Returned as a float if
-            round=False, rounded to nearest int if round=True. Returning as int is the default behavior.
-        """
-        KN = max([5, np.log10(self.N) ** 0.5])  # from Politis & White (2003) (see footnote 3); see also Politis (2001)
-        mmax = int(np.ceil(self.N ** 0.5) + KN)  # max number of significant samples in each record; adds KN based on recommendation of Politis (2003)
-
-        # max block length to consider; This was sqrt(n) in a previous implementation but was changed without justification
-        # or reference explaining why this would be better.
-        Bmax = np.ceil(np.min([3 * self.N ** 0.5, self.N / 3]))  # Updated Dec. 2007; NOTE: no justification/reference in original script; originally sqrt(N)
-
-        c = 2  # from Politis & White (2003)
-
-        record = X.reshape((-1, 1))  # gets the i-th record as a column vector
-
-        # STEP ONE: Determine mhat, the largest lag for which the autocorrelation is still significant.
-        temp = self.mlag(record, mmax)  # creates a matrix of lagged X;
-        temp = temp[mmax:, :]  # only keep rows mmax and greater; this cuts out all of the rows from the matrix created by mlag() that had zeros in them (in the upper-triangular portion of the matrix)
-        temp = np.hstack((record[mmax:], temp)).T  # prepends the original X from mmax onward to the lag matrix
-        # At this point, going up temp's columns is going down X, where the last entry of i-th column in temp is the
-        # i-th element in X. This is equivalent to np.hstack((X[i:mmax+i+1][::-1] for i in range(mmax))) but
-        # handles the case of multivariate observiations (see the definition of mlag). Note that there's probably a
-        # faster way to do this with numpy.roll() or something, but it alread takes so little time relative to anything
-        # else (loading X from disk, SB or TBB methods, etc) that's it's a useless optimization.
-        temp = np.corrcoef(temp)  # correlation coefficient matrix
-        temp = temp[1:, 0]  # keep first column of matrix from second row down; corresponds to autocorrelations from lag=1 to lag=mmax
-        if np.any(np.isnan(temp)):  # TODO: How should we actually deal with these cases?
-            return np.nan
-
-        # Following the empirical rule suggested by Politis ("Adaptive Bandwidth Choice", 2003; see Remark 2.3), to use
-        # c = 2 and KN = 5 (set at beginning of script), we determine which autocorrelation terms are significant.
-        # TODO: check sensitivity to choices of c, KN and raise warning if applicable (see advice of Politis & White (2003))
-        temp2 = np.hstack((self.mlag(temp.reshape((-1, 1)), KN).T, temp[-KN:].reshape((-1, 1))))  # vectors of autocorrelations from lag mhat to lag mhat + KN
-        temp2 = temp2[:, KN:]  # the first KN columns, as they have some empty cells
-        temp2 = abs(temp2) < c * (np.log10(self.N) / self.N) ** 0.5  # checks which values are less than the critical value
-        temp2 = np.sum(temp2, axis=0).reshape((-1, 1))  # counts the number of insignificant autocorrelations
-        temp3 = np.hstack((np.arange(1, len(temp2) + 1).reshape((-1, 1)), temp2))  #
-        inds = np.argwhere(temp2.ravel() == KN).ravel()
-        temp3 = temp3[inds]  # selects rows where ALL KN autocorrelations are insignificant
-
-        if temp3.size == 0:  # no collection of KN autocorrelations were all insignificant, so choose the largest significant lag
-            mhat = max(np.argwhere(abs(temp) > c * (np.log10(self.N) / self.N) ** 0.5))[0]  # typical for high sampling rates (i.e. highly-correlated data); CORRECTED 6/18/2020
-        else:  # if at least one collection of KN autocorrelations is all significant, choose the smallest m
-            mhat = temp3[0, 0]
-
-        M = min([2 * mhat, mmax])
-
-        # STEP TWO: computing the inputs to the function for Bstar
-        kk = np.arange(-M, M + 1)
-
-        if M > 0:  # There's at least one significant autocorrelation term
-            temp = self.mlag(record, M)
-            temp = temp[M:, :]
-            temp = np.cov(np.hstack((record[M:], temp)).T)
-            acv = temp[:, 0].reshape((-1, 1))
-            acv2 = np.hstack((-np.arange(1, M + 1).reshape((-1, 1)), acv[1:]))
-            if len(acv2) > 1:
-                acv2 = acv2[acv2[:, 0].argsort()]
-            acv = np.vstack((acv2[:, 1].reshape((-1, 1)), acv))  # this is \hat{R}
-
-            # See block length selector and tapered block bootstrap papers. These formulae are straight from those papers.
-            # variables with CB --> circular/moving block bootstrap
-            #                SB --> stationary bootstrap
-            lam_acv = self.lam(kk / M) * acv.ravel()  # lam(kk/M) * acv is performed a few times in the MATLAB script so I just do it once and store it here
-            # FINAL STEP: construct optimal block length
-            Bstar = self.Bstar(lam_acv, kk)
-        else:  # No significant autocorrelation terms --> use a block length of 1
-            Bstar = 1
-
-        # NOTE: These lines are my addition. They set the minimum block length to 1 and round the block lengths to the
-        # nearest integer value. The original single_record_comparisons_6.m file doesn't round to the nearest int, opting
-        # to truncate instead. However, rounding is implemented here because that's what's advocated in Politis & White (2003),
-        # though this will admittedly probably not make much difference to the final results. In Bart's MATLAB code, the
-        # minimum of 1 was done in his code, not the opt_block_length script.
-        if Bstar > Bmax:
-            Bstar = Bmax
-        elif Bstar < 1:
-            Bstar = 1
-
-        if round:
-            # only makes sense as an int for all but SB, which could be either a float or an int
-            Bstar = np.round(Bstar).astype(int)
-            # Bstar = np.floor(Bstar).astype(int)
-
-        return Bstar
-
-    @staticmethod
-    def mlag(x, n, init=0):
-        nobs, nvar = x.shape  # nobs = number of observations/samples, nvar = number of variables for which we have samples
-        xlag = np.ones((nobs,
-                        nvar * n)) * init  # array of lags; shape = (number of samples, number of variables * max number of significant samples)
-        icnt = 0
-        for i in range(nvar):
-            for j in range(n):
-                xlag[j + 1:, icnt + j] = x[:nobs - j - 1, i]
-            icnt = icnt + n
-        return xlag
-
-    @staticmethod
-    def lam(kk):
-        return (abs(kk) >= 0) * (abs(kk) < 0.5) + 2 * (1 - abs(kk)) * (abs(kk) >= 0.5) * (abs(kk) <= 1)
-
-    @abstractmethod
-    def Bstar(self, lam_acv, kk):
-        pass
-
-    @abstractmethod
-    def estimate_variance(self, X, b=None):
-        """ Calculates an estimate of the uncertainty of the sample mean ($\sigma^2_{\bar{X}_N}$).
-        Note that this is equal to sigma^2_inf / N. """
-        pass
-
-
-class CircularBlockBootstrap(BootstrapEstimator):
-    """ The circular block bootstrap of Politis and Romano (1991) """
-    def __init__(self, X):
-        super().__init__(X, round=True)
-
-    def estimate_variance(self, X, b=None):
-        if b:
-            self.b = b
-        Y = [*X, *X]
-        XNbar = np.mean(X)
-        sigma2_inf = 1 / (self.b * self.N) * np.sum([np.sum(Y[i:i + int(self.b)]) ** 2 for i in range(self.N)]) - self.b * XNbar ** 2
-        # return sigma2_inf / self.N
-        return sigma2_inf
-
-    def Bstar(self, lam_acv, kk):
-        Dhat = 4 / 3 * np.sum(lam_acv) ** 2
-        Ghat = np.sum(abs(kk) * lam_acv)
-        return (self.N * 2 * Ghat ** 2 / Dhat) ** (1 / 3)
-
-
-class StationaryBootstrap(BootstrapEstimator):
-    """ The stationary bootstrap of Politis and Romano (1994) """
-    def __init__(self, X):
-        super().__init__(X, round=False)
-
-    def estimate_variance(self, X, b=None):
-        if b:
-            self.b = b
-
-        std = np.std(X, ddof=1)
-        ac = acorr(X - np.mean(X), std)
-        j = np.arange(1, self.N + 1)
-        weights = (1 - j / self.N) * (1 - 1 / self.b) ** j + j / self.N * (1 - 1 / self.b) ** (self.N - j)
-        Tu = 1 + 2 * np.sum((weights * ac)[1:self.N])
-        Tu = 1 if Tu < 0 else Tu
-        # return std ** 2 / self.N * Tu
-        return std ** 2 * Tu
-
-    def Bstar(self, lam_acv, kk):
-        Dhat = 2 * np.sum(lam_acv) ** 2
-        Ghat = np.sum(abs(kk) * lam_acv)
-        return (self.N * 2 * Ghat ** 2 / Dhat) ** (1 / 3)
-
-
-class TaperedBlockBootstrap(BootstrapEstimator):
-    """ The tapered block bootstrap of Paparoditis and Poitis (2001) """
-    def __init__(self, X):
-        super().__init__(X)
-
-    def estimate_variance(self, X, b=None):
-        if b:
-            self.b = b
-
-        if self.b == 1:
-            return np.var(X)
-
-        Q = self.N - self.b + 1
-
-        wb_vec = np.array([self._wb(k) for k in range(1, self.b + 1)])
-        wb_cumsum = np.sum(wb_vec) * np.ones(X.shape)
-        cs = np.cumsum(wb_vec)
-        wb_cumsum[:self.b] = cs
-        wb_cumsum[-self.b + 1:] -= cs[:-1]
-        t2 = np.sum(X * wb_cumsum) / Q  # doesn't depend on i so we'll save it and reuse it every iteration
-        tot_sum = np.sum([(np.sum(wb_vec * X[i:i + self.b]) - t2) ** 2 for i in range(self.N - self.b + 1)])
-        var = tot_sum / (Q * np.sum(wb_vec ** 2))
-
-        # return var / self.N
-        return var
-
-    def Bstar(self, lam_acv, kk):
-        Dhat = 1.099 * np.sum(lam_acv) ** 2
-        Ghat = -10.9 * np.sum(kk ** 2 * lam_acv)
-        return (self.N * 4 * Ghat ** 2 / Dhat) ** (1 / 5)
-
-    def _wb(self, t):
-        return self._w((t - 0.5) / self.b)
-
-    @staticmethod
-    def _w(t, c=0.43):
-        if 0 <= t < c:
-            return t / c
-        elif c <= t < 1 - c:
-            return 1
-        elif 1 - c <= t < 1:
-            return (1 - t) / c
-        else:
-            return 0
-
-
-class ACFTruncation:
-    """ Base class for methods of approximating the integral time scale by selecting a point at which to truncate the sum of the autocorrelation function """
-    def __init__(self, X):
-        self.N = len(X)
-        self.std = np.std(X, ddof=1)
-        ac = acorr(X - np.mean(X), self.std)
-        self.b = self.get_b(ac)
-        Tu = 1 + 2 * np.sum(ac[1:int(self.b)])
-        Tu = 1 if Tu < 0 else Tu
-        self.var = self.std ** 2 / self.N * Tu
-
-    @abstractmethod
-    def get_b(self, ac):
-        pass
-
-
-class Minimum(ACFTruncation):
-    """ Truncates the autocorrelation sum at the first minimum """
-    def __init__(self, X):
-        super().__init__(X)
-
-    def get_b(self, ac):
-        return np.argmin(ac) + 1
-
-
-class Zero(ACFTruncation):
-    """ Truncates the autocorrelation sum at the first zero """
-    def __init__(self, X):
-        super().__init__(X)
-
-    def get_b(self, ac):
-        return np.argwhere(ac < 0)[0, 0] + 1
-
-
-class VarWrapper:
-    """ Wraps the calculation of the variance for independent samples to give a consistent interface with the block bootstrap implementations here. """
-    def __init__(self, X):
-        self.var = np.var(X, ddof=1) / len(X)
-
-
-def nonoverlapping_batch_means(std, ac):
-	""" Method of non-overlapping batch means. This is used in this project to calculate the 'parent' statistics based on the full dataset.
-
-	std: float
-		Standard deviation of the 
-    ac : array-like
-        Values of the autocorrelation function
-	"""
-    Tu = 1 + 2 * np.sum(ac[1:])  # Calculation of the integral time scale
-    Tu = 1 if Tu < 0 else Tu
-    return std ** 2 / len(ac) * Tu
-
-
-def acorr(X, std=None):
-    """ Calculates the autocorrelation function (ACF) for values in X, assuming equal time spacing between indices. This method uses a
-    Fast Fourier transform to calculate the ACF. This is much faster than using the definition of the autocorrelation function!
-    
-    Parameters
-    ----------
-    X : array-like
-        One-dimensional array of data
-    std : float (optional)
-        Standard deviation of the data in X
-
-    Returns
-    -------
-    acf : array-like
-        The ACF of X (shape (N,))
+    Long-run variance is the estimated variance of the mean multiplied by
+    the number of observations. The effective block length or largest included
+    ACF lag is recorded when applicable.
     """
-    if not std:
-        std = np.std(X, ddof=1)
-    N = len(X)
-    fvi = np.fft.fft(X, n=2*N)
-    acf = np.real(np.fft.ifft(fvi * np.conjugate(fvi))[:N])
-    acf = acf / (N * std**2)
-    return acf
+
+    mean: float
+    n_observations: int
+    long_run_variance: float
+    block_length: int | float | None = None
+    max_lag: int | None = None
+
+    @property
+    def variance_of_mean(self) -> float:
+        return self.long_run_variance / self.n_observations
+
+    @property
+    def standard_error(self) -> float:
+        return sqrt(self.variance_of_mean)
+
+
+def block_bootstrap(
+    data: ArrayLike,
+    *,
+    method: BlockMethod,
+    block_length: SupportsFloat | SupportsIndex | None = None,
+) -> MeanUncertaintyResult:
+    """Compute the analytic block-bootstrap standard error of the sample mean.
+
+    Supply a single one-dimensional record with at least two observations.
+    The circular and tapered methods use integer block lengths from one to
+    the record size. The stationary method uses a geometric mean block
+    length, which may be any finite real number greater than or equal to one.
+    With block_length=None, use the automatic flat-top pilot.
+
+    The result uses the variance of the resampling distribution directly,
+    without Monte Carlo draws.
+
+    Example
+    -------
+    >>> result = block_bootstrap([0, 1, 2, 3], method="stationary", block_length=2)
+    >>> result.variance_of_mean
+    0.21484375
+    """
+    _validate_block_method(method)
+    values = _series(data)
+    centered = _center(values)
+    if block_length is None:
+        block_length = _select_block_length(
+            centered, method, round_up=method != "stationary"
+        )
+
+    length: int | float
+    if method == "stationary":
+        length = _mean_block_length(block_length)
+        variance = _stationary_variance(centered, length)
+    else:
+        length = _integer_block_length(block_length, values.size)
+        if method == "circular":
+            variance = _circular_variance(centered, length)
+        else:
+            variance = _tapered_variance(centered, length)
+    return MeanUncertaintyResult(
+        mean=float(values.mean()),
+        n_observations=values.size,
+        long_run_variance=variance,
+        block_length=length,
+    )
+
+
+def select_block_length(
+    data: ArrayLike,
+    *,
+    method: BlockMethod,
+    round_up: bool | None = None,
+) -> int | float:
+    """Estimate the MSE-optimal block length with a flat-top pilot.
+
+    The pilot uses Patton's revised aligned-window procedure and
+    method-specific plug-in constants. Short records and degenerate pilots
+    return one. By default, round up for circular and tapered blocks and
+    return the continuous estimate for stationary blocks. Set round_up=False
+    to inspect the continuous estimate for any method.
+    """
+    _validate_block_method(method)
+    if round_up is None:
+        round_up = method != "stationary"
+    return _select_block_length(_center(_series(data)), method, round_up=round_up)
+
+
+def acf_truncation(
+    data: ArrayLike, *, method: TruncationMethod
+) -> MeanUncertaintyResult:
+    """Estimate mean uncertainty by summing autocovariances through a cutoff.
+
+    Use the first local minimum (method="minimum") or first nonpositive lag
+    (method="zero"). The cutoff is included. If no cutoff is found, use all
+    available lags. For constant records, include only lag zero. The lag-zero
+    term uses sample variance, and negative sums are clipped to zero.
+    """
+    values = _series(data)
+    covariance = _autocovariance(_center(values))
+    if method == "minimum":
+        cutoffs = np.flatnonzero(
+            (covariance[1:-1] < covariance[:-2]) & (covariance[1:-1] <= covariance[2:])
+        )
+    elif method == "zero":
+        cutoffs = np.flatnonzero(covariance[1:] <= 0)
+    else:
+        raise ValueError("method must be 'minimum' or 'zero'")
+
+    max_lag = int(cutoffs[0]) + 1 if cutoffs.size else values.size - 1
+    if covariance[0] == 0:
+        max_lag = 0
+    sample_std = np.sqrt(covariance[0] * values.size / (values.size - 1))
+    variance = max(0.0, float(sample_std**2 + 2 * np.sum(covariance[1 : max_lag + 1])))
+    return MeanUncertaintyResult(
+        float(values.mean()), values.size, variance, max_lag=max_lag
+    )
+
+
+def iid_mean(data: ArrayLike) -> MeanUncertaintyResult:
+    """Estimate sample-mean variance assuming independent observations."""
+    values = _series(data)
+    variance = float(np.var(_center(values), ddof=1))
+    return MeanUncertaintyResult(float(values.mean()), values.size, variance)
+
+
+def nonoverlapping_batch_means(
+    data: ArrayLike, *, block_length: SupportsIndex
+) -> MeanUncertaintyResult:
+    """Estimate the uncertainty of the full record's mean using batch means.
+
+    Use at least two complete blocks. Discard any trailing partial block
+    when estimating long-run variance and use the full record size to
+    compute the variance of the mean.
+    """
+    values = _series(data)
+    n = values.size
+    length = _integer_block_length(block_length, n // 2)
+    complete = n // length * length
+    means = _center(values[:complete]).reshape(-1, length).mean(axis=1)
+    variance = length * float(np.var(means, ddof=1))
+    return MeanUncertaintyResult(float(values.mean()), n, variance, block_length=length)
+
+
+def acorr(data: ArrayLike, std: float | None = None) -> FloatArray:
+    """Return the centered, linear ACF for lags 0 through N-1.
+
+    By default, normalize by the empirical lag-zero autocovariance. Supply
+    std to normalize by an external variance instead. For constant data
+    without an external scale, the ACF is undefined.
+    """
+    covariance = _autocovariance(_center(_series(data)))
+    if std is None:
+        variance = covariance[0]
+    else:
+        if not np.isfinite(std) or std <= 0:
+            raise ValueError("std must be positive and finite")
+        variance = std**2
+    if variance <= 0:
+        raise ValueError("autocorrelation is undefined for a constant record")
+    return covariance / variance
+
+
+def _series(data: ArrayLike) -> FloatArray:
+    """Validate a single real-valued record and convert it to float64."""
+    values = np.asarray(data)
+    if values.ndim != 1 or values.size < 2:
+        raise ValueError("expected a one-dimensional record with at least two samples")
+    if np.iscomplexobj(values):
+        raise ValueError("record must be real-valued")
+    values = values.astype(np.float64, copy=False)
+    if not np.all(np.isfinite(values)):
+        raise ValueError("record must contain only finite values")
+    return values
+
+
+def _center(values: FloatArray) -> FloatArray:
+    # Shift before computing the mean to preserve small fluctuations around
+    # a large offset and return exactly zero for constant records.
+    shifted = values - values[0]
+    return shifted - shifted.mean()
+
+
+def _validate_block_method(method: BlockMethod) -> None:
+    if method not in _PLUGIN_CONSTANTS:
+        raise ValueError("method must be 'circular', 'stationary', or 'tapered'")
+
+
+def _integer_block_length(value: SupportsFloat | SupportsIndex, maximum: int) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, SupportsIndex):
+        raise ValueError("block length must be an integer")
+    try:
+        length = index(value)
+    except TypeError as exc:
+        raise ValueError("block length must be an integer") from exc
+    if not 1 <= length <= maximum:
+        raise ValueError(f"block length must be between 1 and {maximum}")
+    return length
+
+
+def _mean_block_length(value: SupportsFloat | SupportsIndex) -> float:
+    message = "expected a finite mean block length of at least one"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(message)
+    length = float(value)
+    if not np.isfinite(length) or length < 1:
+        raise ValueError(message)
+    return length
+
+
+def _autocovariance(centered: FloatArray) -> FloatArray:
+    """Linear autocovariances at lags 0 through N-1, divided by N."""
+    n = centered.size
+    result = correlate(centered, centered, mode="full", method="auto")[n - 1 :] / n
+    result[0] = np.dot(centered, centered) / n
+    return result
+
+
+def _circular_variance(centered: FloatArray, block_length: int) -> float:
+    if block_length == centered.size:
+        return 0.0
+    wrapped = np.concatenate((centered, centered[: block_length - 1]))
+    sums = correlate(wrapped, np.ones(block_length), mode="valid", method="auto")
+    return float(np.var(sums)) / block_length
+
+
+def _stationary_variance(centered: FloatArray, block_length: float) -> float:
+    covariance = _autocovariance(centered)
+    n = centered.size
+    lags = np.arange(1, n)
+    q = 1 - 1 / block_length
+    fraction = lags / n
+    weights = (1 - fraction) * q**lags + fraction * q ** (n - lags)
+    return max(0.0, float(covariance[0] + 2 * np.dot(weights, covariance[1:])))
+
+
+def _tapered_variance(centered: FloatArray, block_length: int) -> float:
+    positions = (np.arange(block_length) + 0.5) / block_length
+    weights = np.minimum(1, np.minimum(positions, 1 - positions) / _TAPER_WIDTH)
+    scores = correlate(centered, weights, mode="valid", method="auto")
+    return float(np.var(scores) / np.dot(weights, weights))
+
+
+def _select_block_length(
+    centered: FloatArray, method: BlockMethod, *, round_up: bool
+) -> int | float:
+    n = centered.size
+    run_length = max(5, int(np.sqrt(np.log10(n))))
+    max_lag = int(np.ceil(np.sqrt(n))) + run_length
+    fallback = 1 if round_up else 1.0
+    if n - max_lag < 2 or not np.any(centered):
+        return fallback
+
+    _, correlations = _aligned_lags(centered, max_lag)
+    if correlations[0] == 0:
+        return fallback
+    threshold = 2 * np.sqrt(np.log10(n) / n)
+    small = np.abs(correlations[1:]) < threshold
+    runs = np.lib.stride_tricks.sliding_window_view(small, run_length)
+    first_run = np.flatnonzero(runs.all(axis=1))
+    if first_run.size:
+        m = int(first_run[0]) + 1
+    else:
+        m = int(np.flatnonzero(~small)[-1]) + 1
+    bandwidth = min(2 * m, max_lag)
+
+    covariances, _ = _aligned_lags(centered, bandwidth)
+    lags = np.arange(-bandwidth, bandwidth + 1)
+    symmetric = np.concatenate((covariances[:0:-1], covariances))
+    weights = np.clip(2 * (1 - np.abs(lags / bandwidth)), 0, 1)
+    weighted = weights * symmetric
+    lag_power, bias_factor, variance_factor = _PLUGIN_CONSTANTS[method]
+    order = 2 * lag_power + 1
+    spectral_sum = abs(np.sum(weighted))
+    moment = abs(np.dot(np.abs(lags) ** lag_power, weighted))
+    if moment == 0:
+        return fallback
+
+    cap = np.ceil(min(3 * np.sqrt(n), n / 3))
+    if spectral_sum == 0:
+        length = cap
+    else:
+        ratio = moment / spectral_sum
+        estimate = (n * bias_factor / variance_factor) ** (1 / order) * ratio ** (
+            2 / order
+        )
+        length = np.clip(estimate, 1, cap)
+    return int(np.ceil(length)) if round_up else float(length)
+
+
+def _aligned_lags(centered: FloatArray, max_lag: int) -> tuple[FloatArray, FloatArray]:
+    """First column of the pilot's covariance and correlation matrices.
+
+    Each lag uses the same response suffix, with both paired slices centered
+    within the common window.
+    """
+    response = _center(centered[max_lag:])
+    response_norm = np.linalg.norm(response)
+    size = response.size
+    covariances = np.empty(max_lag + 1)
+    correlations = np.zeros(max_lag + 1)
+    for lag in range(max_lag + 1):
+        start = max_lag - lag
+        predictor = _center(centered[start : start + size])
+        cross_product = np.dot(response, predictor)
+        covariances[lag] = cross_product / (size - 1)
+        norm = response_norm * np.linalg.norm(predictor)
+        if norm > 0:
+            correlations[lag] = cross_product / norm
+    return covariances, correlations
